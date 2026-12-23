@@ -1,0 +1,419 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Tether Smash</title>
+<script src="https://sdk.crazygames.com/crazygames-sdk-v3.js"></script>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#0d0f1f;font-family:system-ui,sans-serif;color:#fff;user-select:none;-webkit-user-select:none;touch-action:none}
+canvas{display:block;width:100%;height:100%}
+.btn{font:700 15px system-ui,sans-serif;color:#fff;background:#232747;border:2px solid #4b5299;border-radius:12px;cursor:pointer}
+.btn:hover{border-color:#ffd166}
+#top{position:fixed;right:8px;top:calc(8px + env(safe-area-inset-top));display:flex;gap:6px}
+#top .btn{width:44px;height:40px}
+#dash{position:fixed;right:18px;bottom:calc(18px + env(safe-area-inset-bottom));width:84px;height:84px;border-radius:50%;display:none}
+#panel{position:fixed;inset:0;display:none;align-items:center;justify-content:center;flex-direction:column;gap:10px;background:#0d0f1fdd;text-align:center;padding:16px;overflow:auto}
+#panel h1{margin:0 0 4px;font-size:30px;color:#ffd166}
+#panel p{margin:0;opacity:.85}
+#panel .btn{width:min(320px,90vw);padding:14px}
+#panel small{display:block;font-weight:400;opacity:.8;margin-top:4px}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="top"><button class="btn" id="mute" aria-label="Sound">🔊</button><button class="btn" id="pause" aria-label="Pause">⏸</button></div>
+<button class="btn" id="dash">DASH</button>
+<div id="panel"></div>
+<script>
+'use strict';
+// Set to true only after CrazyGames grants Full Launch (ads are disabled in Basic Launch).
+const ADS_ENABLED = false;
+
+const $ = id => document.getElementById(id);
+const cv = $('c'), g = cv.getContext('2d'), panel = $('panel');
+const TAU = Math.PI * 2, rand = (a, b) => a + Math.random() * (b - a), clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+let W = 0, H = 0, Z = 1, SDK = null;
+
+/* ---------- platform ---------- */
+const sdkCall = fn => { try { if (SDK) fn(SDK); } catch (e) {} };
+let playing = false;
+function setPlaying(on) {
+  if (on === playing || !SDK) return;
+  playing = on;
+  sdkCall(s => on ? s.game.gameplayStart() : s.game.gameplayStop());
+}
+const store = {
+  get(k) { try { const v = SDK ? SDK.data.getItem(k) : localStorage.getItem(k); return v; } catch (e) { return null; } },
+  set(k, v) { try { SDK ? SDK.data.setItem(k, String(v)) : localStorage.setItem(k, String(v)); } catch (e) {} }
+};
+async function initSDK() {
+  try {
+    const s = window.CrazyGames && window.CrazyGames.SDK;
+    if (!s) return;
+    await Promise.race([s.init(), new Promise((_, no) => setTimeout(() => no(), 4000))]);
+    if (s.environment === 'disabled') return;
+    SDK = s;
+    sdkCall(x => x.game.loadingStart());
+    best = Math.max(best, +store.get('tetherBest') || 0);
+    sdkCall(x => {
+      platformMute = !!x.game.settings.muteAudio;
+      x.game.addSettingsChangeListener(st => { platformMute = !!st.muteAudio; applyVolume(); });
+    });
+    sdkCall(x => x.game.loadingStop());
+    applyVolume();
+    if (state === 'play' && started) setPlaying(true);
+  } catch (e) {}
+}
+function showAd(type, done) {
+  if (!ADS_ENABLED || !SDK) return done(false);
+  let finished = false;
+  const end = ok => { if (finished) return; finished = true; adMute = false; applyVolume(); done(ok); };
+  try {
+    SDK.ad.requestAd(type, {
+      adStarted: () => { adMute = true; applyVolume(); },
+      adFinished: () => end(true),
+      adError: () => end(false)
+    });
+  } catch (e) { end(false); }
+}
+
+/* ---------- sound (all synthesised) ---------- */
+let ac = null, master = null, userMute = false, platformMute = false, adMute = false, beat = 0, beatT = 0;
+function audioOn() {
+  if (!ac) {
+    try { ac = new (window.AudioContext || window.webkitAudioContext)(); master = ac.createGain(); master.connect(ac.destination); applyVolume(); } catch (e) { return; }
+  }
+  if (ac.state === 'suspended') ac.resume();
+}
+function applyVolume() { if (master) master.gain.value = (userMute || platformMute || adMute) ? 0 : 0.5; }
+function tone(f, dur, type = 'square', vol = 0.12, slide = 0) {
+  if (!ac) return;
+  const o = ac.createOscillator(), a = ac.createGain(), t = ac.currentTime;
+  o.type = type; o.frequency.setValueAtTime(f, t);
+  if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(30, f + slide), t + dur);
+  a.gain.setValueAtTime(vol, t); a.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  o.connect(a); a.connect(master); o.start(t); o.stop(t + dur);
+}
+
+/* ---------- state ---------- */
+let state = 'play', p, ball, foes, shots, gems, bits, drops, texts, time, score, kills, combo, comboT, shake, spawnT, bossN, revived, started, runs = 0;
+let best = 0;
+try { best = +localStorage.getItem('tetherBest') || 0; } catch (e) {}
+
+function reset() {
+  p = { x: 0, y: 0, vx: 0, vy: 0, r: 15, hp: 5, max: 5, inv: 0, dashT: 0, dashCd: 0, speed: 260, shield: 0, magnet: 130, xp: 0, need: 4, lvl: 1 };
+  ball = { x: 70, y: 0, vx: 0, vy: 0, r: 21, len: 120, dmg: 1, twins: 0, frenzy: 0 };
+  foes = []; shots = []; gems = []; bits = []; drops = []; texts = [];
+  time = score = kills = combo = comboT = shake = bossN = 0; spawnT = 1; revived = false; started = false;
+}
+
+/* ---------- input ---------- */
+const keys = {};
+let mouseFrom = null, touchStart = null, touchVec = { x: 0, y: 0 }, mouse = null, isTouch = matchMedia('(pointer: coarse)').matches;
+addEventListener('keydown', e => {
+  const k = e.code;
+  if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(k)) e.preventDefault();
+  keys[k] = true; audioOn();
+  if (k.startsWith('Key') || k.startsWith('Arrow')) mouse = null;
+  if (k === 'Space') dash();
+  if (k === 'KeyP') togglePause();
+  if (state === 'level' && /^Digit[123]$/.test(k)) { const b = panel.querySelectorAll('button')[+k.slice(5) - 1]; if (b) b.click(); }
+});
+addEventListener('keyup', e => keys[e.code] = false);
+cv.addEventListener('pointerdown', e => {
+  audioOn(); e.preventDefault();
+  if (e.pointerType === 'mouse') { mouse = { x: e.clientX, y: e.clientY }; dash(); }
+  else { isTouch = true; if (!touchStart) touchStart = { id: e.pointerId, x: e.clientX, y: e.clientY }; }
+});
+addEventListener('pointermove', e => {
+  if (e.pointerType === 'mouse') {
+    // browsers can send a fake mouse event on load, so wait for real movement
+    if (!mouseFrom) mouseFrom = { x: e.clientX, y: e.clientY };
+    if (mouse || Math.hypot(e.clientX - mouseFrom.x, e.clientY - mouseFrom.y) > 8) mouse = { x: e.clientX, y: e.clientY };
+  }
+  else if (touchStart && e.pointerId === touchStart.id) {
+    const dx = e.clientX - touchStart.x, dy = e.clientY - touchStart.y, d = Math.hypot(dx, dy), m = Math.min(d / 50, 1);
+    touchVec = d > 6 ? { x: dx / d * m, y: dy / d * m } : { x: 0, y: 0 };
+  }
+});
+const lift = e => { if (touchStart && e.pointerId === touchStart.id) { touchStart = null; touchVec = { x: 0, y: 0 }; } };
+addEventListener('pointerup', lift); addEventListener('pointercancel', lift);
+addEventListener('contextmenu', e => e.preventDefault());
+addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
+document.addEventListener('visibilitychange', () => { if (document.hidden && state === 'play' && started) togglePause(); });
+$('dash').addEventListener('pointerdown', e => { e.preventDefault(); audioOn(); dash(); });
+$('mute').onclick = e => { audioOn(); userMute = !userMute; e.currentTarget.textContent = userMute ? '🔇' : '🔊'; applyVolume(); e.currentTarget.blur(); };
+$('pause').onclick = e => { togglePause(); e.currentTarget.blur(); };
+
+function dash() {
+  if (state !== 'play' || p.dashCd > 0) return;
+  p.dashT = 0.18; p.dashCd = 1.6; p.inv = Math.max(p.inv, 0.3); tone(200, 0.18, 'sawtooth', 0.1, 500);
+}
+
+/* ---------- panels ---------- */
+function show(title, text, buttons) {
+  panel.innerHTML = '<h1>' + title + '</h1><p>' + text + '</p>';
+  for (const [label, fn] of buttons) {
+    const b = document.createElement('button'); b.className = 'btn'; b.innerHTML = label; b.onclick = () => { audioOn(); fn(); };
+    panel.appendChild(b);
+  }
+  panel.style.display = 'flex';
+}
+function resume() { panel.style.display = 'none'; state = 'play'; if (started) setPlaying(true); }
+function togglePause() {
+  if (state === 'play') { state = 'pause'; setPlaying(false); show('Paused', 'Take a breath.', [['Resume', resume]]); }
+  else if (state === 'pause') resume();
+}
+const UPGRADES = [
+  ['Heavy Core', 'Bigger ball, more damage', () => { ball.r += 4; ball.dmg += 1; }],
+  ['Long Chain', 'Wider swing', () => ball.len += 30],
+  ['Quick Feet', 'Move faster', () => p.speed += 30],
+  ['Twin Orb', 'A spinning orb guards you', () => ball.twins++, () => ball.twins < 3],
+  ['Magnet', 'Grab gems from farther away', () => p.magnet += 70],
+  ['Extra Heart', '+1 max heart and full heal', () => { p.max++; p.hp = p.max; }, () => p.max < 8]
+];
+function levelUp() {
+  state = 'level'; setPlaying(false); tone(400, 0.4, 'triangle', 0.2, 500);
+  const pool = UPGRADES.filter(u => !u[3] || u[3]()).sort(() => Math.random() - 0.5).slice(0, 3);
+  // short delay guard so a dash click cannot pick a card by accident
+  const openAt = performance.now();
+  show('Level ' + p.lvl, 'Pick one upgrade', pool.map((u, i) => [(i + 1) + '. ' + u[0] + '<small>' + u[1] + '</small>', () => { if (performance.now() - openAt < 350) return; u[2](); resume(); }]));
+}
+function gameOver() {
+  state = 'over'; setPlaying(false); runs++; tone(220, 0.7, 'sawtooth', 0.2, -180);
+  const s = Math.floor(score);
+  if (s > best) { best = s; store.set('tetherBest', best); sdkCall(x => x.game.happytime()); }
+  const buttons = [];
+  if (ADS_ENABLED && SDK && !revived) buttons.push(['▶ Watch ad: revive once', () => {
+    panel.style.display = 'none';
+    showAd('rewarded', ok => {
+      if (!ok) { state = 'play'; runs--; gameOver(); return; }
+      revived = true; p.hp = 3; p.inv = 3; foes = foes.filter(f => f.boss); shots = []; resume();
+    });
+  }]);
+  buttons.push(['Play again', () => {
+    panel.style.display = 'none'; state = 'ad';
+    const go = () => { reset(); resume(); };
+    runs % 2 === 0 ? showAd('midgame', go) : go();
+  }]);
+  show('Game Over', 'Score ' + s + ' · Best ' + best + '<br>Smashed ' + kills + ' · Survived ' + Math.floor(time) + 's', buttons);
+}
+
+/* ---------- world ---------- */
+function burst(x, y, color, n = 10) {
+  for (let i = 0; i < n && bits.length < 260; i++) { const a = rand(0, TAU), s = rand(40, 260); bits.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, t: rand(0.25, 0.6), color }); }
+}
+const say = (x, y, str, color = '#fff') => texts.push({ x, y, str, color, t: 0.8 });
+const TYPES = {
+  chaser: { r: 14, hp: 1, sp: 65, color: '#ef476f', pts: 10 },
+  dasher: { r: 12, hp: 1, sp: 60, color: '#ff9f1c', pts: 20 },
+  splitter: { r: 20, hp: 3, sp: 55, color: '#9b5de5', pts: 30 },
+  mini: { r: 9, hp: 1, sp: 120, color: '#c7a0ff', pts: 5 },
+  shooter: { r: 15, hp: 2, sp: 50, color: '#06d6a0', pts: 30 },
+  tank: { r: 26, hp: 6, sp: 38, color: '#4895ef', pts: 50 },
+  boss: { r: 52, hp: 40, sp: 45, color: '#f72585', pts: 500 }
+};
+function addFoe(type, x, y) {
+  const t = TYPES[type];
+  if (x === undefined) { const a = rand(0, TAU), d = Math.hypot(W, H) / Z / 2 + 40; x = p.x + Math.cos(a) * d; y = p.y + Math.sin(a) * d; }
+  const hp = type === 'boss' ? t.hp * bossN : t.hp;
+  foes.push({ type, x, y, vx: 0, vy: 0, r: t.r, hp, max: hp, sp: t.sp, color: t.color, pts: t.pts, hit: 0, t: rand(1, 3), boss: type === 'boss' });
+}
+function spawn() {
+  const pool = ['chaser', 'chaser', 'chaser'];
+  if (time > 20) pool.push('dasher');
+  if (time > 35) pool.push('splitter');
+  if (time > 50) pool.push('shooter');
+  if (time > 75) pool.push('tank');
+  addFoe(pool[Math.random() * pool.length | 0]);
+}
+function damage(f, d) {
+  if (f.hit > 0) return;
+  f.hp -= d; f.hit = 0.25; burst(f.x, f.y, f.color, 5); tone(f.boss ? 110 : 170, 0.07, 'square', 0.09);
+  if (f.hp > 0) return;
+  f.dead = true; kills++; combo++; comboT = 2.5;
+  const gain = f.pts * Math.min(1 + Math.floor(combo / 5), 5);
+  score += gain; say(f.x, f.y, '+' + gain, '#ffd166');
+  burst(f.x, f.y, f.color, f.boss ? 80 : 14); shake = Math.min(14, shake + (f.boss ? 14 : 3));
+  tone(300 + Math.min(combo, 20) * 30, 0.12, 'triangle', 0.14, 200);
+  for (let i = 0; i < (f.boss ? 12 : 1); i++) gems.push({ x: f.x + rand(-30, 30), y: f.y + rand(-30, 30) });
+  if (f.type === 'splitter') for (let i = -1; i <= 1; i += 2) addFoe('mini', f.x + i * 18, f.y);
+  if (f.boss || Math.random() < 0.04) drops.push({ x: f.x, y: f.y, kind: ['heart', 'shield', 'frenzy', 'bomb'][Math.random() * 4 | 0], t: 12 });
+  if (f.boss) sdkCall(x => x.game.happytime());
+}
+function hurt() {
+  if (p.inv > 0) return;
+  if (p.shield > 0) { p.shield = 0; p.inv = 1; say(p.x, p.y, 'Shield broke', '#8ecae6'); return; }
+  p.hp--; p.inv = 1.2; shake = 14; combo = 0; tone(90, 0.3, 'sawtooth', 0.22, -50); burst(p.x, p.y, '#fff', 20);
+  if (p.hp <= 0) gameOver();
+}
+function pick(kind) {
+  tone(600, 0.25, 'triangle', 0.18, 400);
+  if (kind === 'heart') { p.hp = Math.min(p.max, p.hp + 1); say(p.x, p.y, '+1 Heart', '#ff5d8f'); }
+  if (kind === 'shield') { p.shield = 1; say(p.x, p.y, 'Shield', '#8ecae6'); }
+  if (kind === 'frenzy') { ball.frenzy = 7; say(p.x, p.y, 'Frenzy!', '#ffd166'); }
+  if (kind === 'bomb') { say(p.x, p.y, 'Boom!', '#ff9f1c'); shake = 16; for (const f of foes.slice()) { f.hit = 0; damage(f, f.boss ? 8 : 99); } }
+}
+
+function update(dt) {
+  let ix = (keys.KeyD || keys.ArrowRight ? 1 : 0) - (keys.KeyA || keys.ArrowLeft ? 1 : 0);
+  let iy = (keys.KeyS || keys.ArrowDown ? 1 : 0) - (keys.KeyW || keys.ArrowUp ? 1 : 0);
+  if (ix || iy) { const d = Math.hypot(ix, iy); ix /= d; iy /= d; }
+  else if (touchStart) { ix = touchVec.x; iy = touchVec.y; }
+  else if (mouse) {
+    const dx = (mouse.x - W / 2) / Z, dy = (mouse.y - H / 2) / Z, d = Math.hypot(dx, dy);
+    if (d > 20) { const m = Math.min((d - 20) / 100, 1); ix = dx / d * m; iy = dy / d * m; }
+  }
+  // the world waits until the player first moves
+  if (!started) { if (ix || iy) { started = true; setPlaying(true); for (let i = 0; i < 4; i++) addFoe('chaser'); } else return; }
+
+  time += dt; score += dt; p.inv -= dt; p.dashCd -= dt; p.dashT -= dt; ball.frenzy -= dt;
+  const boost = p.dashT > 0 ? 3.2 : 1, ease = Math.min(1, dt * 12);
+  p.vx += (ix * p.speed * boost - p.vx) * ease; p.vy += (iy * p.speed * boost - p.vy) * ease;
+  p.x += p.vx * dt; p.y += p.vy * dt;
+
+  // elastic tether
+  const len = ball.len * (ball.frenzy > 0 ? 1.4 : 1);
+  let dx = p.x - ball.x, dy = p.y - ball.y, d = Math.hypot(dx, dy) || 1;
+  if (d > len) { const pull = (d - len) * 38; ball.vx += dx / d * pull * dt; ball.vy += dy / d * pull * dt; }
+  const drag = Math.pow(0.45, dt); ball.vx *= drag; ball.vy *= drag;
+  const sp = Math.hypot(ball.vx, ball.vy);
+  if (sp > 1100) { ball.vx *= 1100 / sp; ball.vy *= 1100 / sp; }
+  ball.x += ball.vx * dt; ball.y += ball.vy * dt;
+  dx = ball.x - p.x; dy = ball.y - p.y; d = Math.hypot(dx, dy);
+  if (d > len * 1.8) { ball.x = p.x + dx / d * len * 1.8; ball.y = p.y + dy / d * len * 1.8; }
+  const br = ball.r * (ball.frenzy > 0 ? 1.6 : 1), live = sp > 170 || ball.frenzy > 0;
+
+  if ((spawnT -= dt) <= 0) { if (foes.length < 70) spawn(); spawnT = Math.max(0.3, 1.5 - time * 0.008); }
+  if (time > (bossN + 1) * 60) { bossN++; addFoe('boss'); say(p.x, p.y - 80, 'BOSS!', '#f72585'); tone(80, 0.8, 'sawtooth', 0.25, 60); }
+
+  for (const f of foes) {
+    if (f.dead) continue;
+    f.hit -= dt; f.t -= dt;
+    const fx = p.x - f.x, fy = p.y - f.y, fd = Math.hypot(fx, fy) || 1;
+    let tx = fx / fd * f.sp, ty = fy / fd * f.sp;
+    if (f.type === 'dasher' && f.t <= 0) { f.vx = fx / fd * 420; f.vy = fy / fd * 420; f.t = 2.6; }
+    if (f.type === 'shooter') {
+      if (fd < 240) { tx = -tx; ty = -ty; }
+      if (f.t <= 0 && fd < 450) { shots.push({ x: f.x, y: f.y, vx: fx / fd * 170, vy: fy / fd * 170, t: 4 }); f.t = 2.4; }
+    }
+    if (f.boss && f.t <= 0) { for (let i = 0; i < 10; i++) { const a = i / 10 * TAU + time; shots.push({ x: f.x, y: f.y, vx: Math.cos(a) * 140, vy: Math.sin(a) * 140, t: 5 }); } f.t = 3; }
+    const k = Math.min(1, dt * 3);
+    f.vx += (tx - f.vx) * k; f.vy += (ty - f.vy) * k; f.x += f.vx * dt; f.y += f.vy * dt;
+    if (live && Math.hypot(ball.x - f.x, ball.y - f.y) < br + f.r && f.hit <= 0) {
+      damage(f, ball.dmg * (sp > 600 ? 2 : 1));
+      if (!f.boss) { f.vx = ball.vx * 0.6; f.vy = ball.vy * 0.6; }
+    }
+    // the chain itself cuts too, while the ball is moving fast
+    if (live && !f.dead) {
+      const cx = ball.x - p.x, cy = ball.y - p.y, u = clamp(((f.x - p.x) * cx + (f.y - p.y) * cy) / (cx * cx + cy * cy || 1), 0.25, 1);
+      if (Math.hypot(p.x + cx * u - f.x, p.y + cy * u - f.y) < f.r + 4) damage(f, ball.dmg);
+    }
+    for (let i = 0; i < ball.twins; i++) {
+      const a = time * 3.5 + i * TAU / ball.twins;
+      if (Math.hypot(p.x + Math.cos(a) * 52 - f.x, p.y + Math.sin(a) * 52 - f.y) < 9 + f.r) damage(f, 1);
+    }
+    if (!f.dead && fd < f.r + p.r - 4) hurt();
+    if (state !== 'play') return;
+  }
+  foes = foes.filter(f => !f.dead);
+
+  for (const s of shots) {
+    s.x += s.vx * dt; s.y += s.vy * dt; s.t -= dt;
+    if (Math.hypot(s.x - ball.x, s.y - ball.y) < br + 6) { s.t = 0; burst(s.x, s.y, '#fff', 3); }
+    else if (Math.hypot(s.x - p.x, s.y - p.y) < p.r + 3) { s.t = 0; hurt(); if (state !== 'play') return; }
+  }
+  shots = shots.filter(s => s.t > 0);
+
+  let levelled = false;
+  for (const m of gems) {
+    const gx = p.x - m.x, gy = p.y - m.y, gd = Math.hypot(gx, gy) || 1;
+    if (gd < p.magnet) { m.x += gx / gd * 420 * dt; m.y += gy / gd * 420 * dt; }
+    if (gd < p.r + 8) { m.got = true; p.xp++; tone(900, 0.05, 'sine', 0.08); if (p.xp >= p.need) { p.xp = 0; p.lvl++; p.need = Math.round(p.need * 1.3 + 2); levelled = true; } }
+  }
+  gems = gems.filter(m => !m.got).slice(-150);
+  for (const o of drops) { o.t -= dt; if (Math.hypot(o.x - p.x, o.y - p.y) < p.r + 16) { o.t = 0; pick(o.kind); } }
+  drops = drops.filter(o => o.t > 0);
+  if ((comboT -= dt) <= 0) combo = 0;
+  if (levelled) levelUp();
+}
+
+/* ---------- draw ---------- */
+function circle(x, y, r, color) { g.fillStyle = color; g.beginPath(); g.arc(x, y, r, 0, TAU); g.fill(); }
+function label(str, x, y, size, color = '#fff', align = 'center') { g.font = '800 ' + size + 'px system-ui,sans-serif'; g.textAlign = align; g.fillStyle = color; g.fillText(str, x, y); }
+function draw() {
+  const dpr = Math.min(devicePixelRatio || 1, 2);
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.fillStyle = '#0d0f1f'; g.fillRect(0, 0, W, H);
+  g.save();
+  g.translate(W / 2 + rand(-shake, shake), H / 2 + rand(-shake, shake)); g.scale(Z, Z); g.translate(-p.x, -p.y);
+  const vw = W / Z / 2 + 80, vh = H / Z / 2 + 80;
+  g.strokeStyle = '#1d2140'; g.lineWidth = 1; g.beginPath();
+  for (let x = Math.floor((p.x - vw) / 60) * 60; x < p.x + vw; x += 60) { g.moveTo(x, p.y - vh); g.lineTo(x, p.y + vh); }
+  for (let y = Math.floor((p.y - vh) / 60) * 60; y < p.y + vh; y += 60) { g.moveTo(p.x - vw, y); g.lineTo(p.x + vw, y); }
+  g.stroke();
+  for (const m of gems) circle(m.x, m.y, 5, '#64dfdf');
+  for (const o of drops) { circle(o.x, o.y, 15, '#ffffff22'); label({ heart: '❤', shield: '🛡', frenzy: '⚡', bomb: '💣' }[o.kind], o.x, o.y + 7, 20); }
+  for (const f of foes) {
+    circle(f.x, f.y, f.r, f.hit > 0.15 ? '#fff' : f.color);
+    circle(f.x - f.r * 0.3, f.y - f.r * 0.15, f.r * 0.14, '#0d0f1f'); circle(f.x + f.r * 0.3, f.y - f.r * 0.15, f.r * 0.14, '#0d0f1f');
+    if (f.type === 'dasher' && f.t < 0.5) { g.strokeStyle = '#fff'; g.lineWidth = 2; g.beginPath(); g.arc(f.x, f.y, f.r + 5, 0, TAU); g.stroke(); }
+    if (f.max > 2) { g.fillStyle = '#0008'; g.fillRect(f.x - f.r, f.y - f.r - 10, f.r * 2, 4); g.fillStyle = '#fff'; g.fillRect(f.x - f.r, f.y - f.r - 10, f.r * 2 * Math.max(0, f.hp / f.max), 4); }
+  }
+  for (const s of shots) circle(s.x, s.y, 6, '#ff6b6b');
+  g.strokeStyle = '#8d93c7'; g.lineWidth = 3; g.beginPath(); g.moveTo(p.x, p.y); g.lineTo(ball.x, ball.y); g.stroke();
+  const br = ball.r * (ball.frenzy > 0 ? 1.6 : 1), fast = Math.hypot(ball.vx, ball.vy) > 170 || ball.frenzy > 0;
+  if (fast) circle(ball.x, ball.y, br + 7, '#ffd16633');
+  circle(ball.x, ball.y, br, fast ? '#ffd166' : '#6c7096');
+  for (let i = 0; i < ball.twins; i++) { const a = time * 3.5 + i * TAU / ball.twins; circle(p.x + Math.cos(a) * 52, p.y + Math.sin(a) * 52, 9, '#ffd166'); }
+  if (p.inv <= 0 || Math.floor(p.inv * 12) % 2) circle(p.x, p.y, p.r, '#f1f2ff');
+  if (p.shield) { g.strokeStyle = '#8ecae6'; g.lineWidth = 3; g.beginPath(); g.arc(p.x, p.y, p.r + 8, 0, TAU); g.stroke(); }
+  for (const b of bits) { g.globalAlpha = Math.min(1, b.t * 2.5); g.fillStyle = b.color; g.fillRect(b.x - 2, b.y - 2, 4, 4); }
+  g.globalAlpha = 1;
+  for (const t of texts) label(t.str, t.x, t.y, 16, t.color);
+  g.restore();
+
+  // HUD
+  g.fillStyle = '#232747'; g.fillRect(0, 0, W, 5); g.fillStyle = '#64dfdf'; g.fillRect(0, 0, W * p.xp / p.need, 5);
+  label('❤'.repeat(Math.max(0, p.hp)) + '♡'.repeat(Math.max(0, p.max - p.hp)), 12, 30, 20, '#ff5d8f', 'left');
+  label('Score ' + Math.floor(score), 12, 54, 16, '#fff', 'left');
+  label('Best ' + best + '  ·  Lv ' + p.lvl, 12, 74, 13, '#aab', 'left');
+  if (combo >= 5) label('Combo ' + combo + '  x' + Math.min(1 + Math.floor(combo / 5), 5), W / 2, 90, 20, '#ffd166');
+  if (!started) {
+    label(isTouch ? 'Drag to move' : 'Move your mouse (or WASD)', W / 2, H / 2 - 110, Math.min(26, W / 15));
+    label('Swing the ball into enemies!', W / 2, H / 2 - 78, Math.min(20, W / 19), '#ffd166');
+  } else if (time < 8) label(isTouch ? 'Tap DASH to escape' : 'Click or Space to dash', W / 2, H - 130, Math.min(18, W / 20), '#ccd');
+  if (touchStart) { g.strokeStyle = '#fff5'; g.lineWidth = 2; g.beginPath(); g.arc(touchStart.x, touchStart.y, 50, 0, TAU); g.stroke(); circle(touchStart.x + touchVec.x * 50, touchStart.y + touchVec.y * 50, 18, '#fff5'); }
+  const d = $('dash'); d.style.display = isTouch ? 'block' : 'none'; d.style.opacity = p.dashCd > 0 ? 0.4 : 1;
+}
+
+function resize() {
+  const dpr = Math.min(devicePixelRatio || 1, 2);
+  W = innerWidth; H = innerHeight; cv.width = W * dpr; cv.height = H * dpr;
+  Z = clamp(Math.min(W, H) / 650, 0.6, 1.5);
+}
+addEventListener('resize', resize);
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min((now - last) / 1000, 0.033); last = now;
+  if (state === 'play') {
+    update(dt);
+    if (ac && started && (beatT -= dt) <= 0) { tone([110, 110, 165, 147][beat++ % 4], 0.18, 'triangle', 0.07); beatT = 0.3; }
+  }
+  if (state !== 'pause' && state !== 'level') {
+    for (const b of bits) { b.x += b.vx * dt; b.y += b.vy * dt; b.t -= dt; }
+    bits = bits.filter(b => b.t > 0);
+    for (const t of texts) { t.y -= 40 * dt; t.t -= dt; }
+    texts = texts.filter(t => t.t > 0).slice(-30);
+    shake = Math.max(0, shake - dt * 40);
+  }
+  draw();
+  requestAnimationFrame(frame);
+}
+resize(); reset(); requestAnimationFrame(frame);
+initSDK();
+</script>
+</body>
+</html>
